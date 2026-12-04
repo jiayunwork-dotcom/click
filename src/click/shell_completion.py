@@ -6,6 +6,7 @@ import re
 import typing as t
 from gettext import gettext as _
 
+from .core import _COMPLETION_FILE_ERROR_KEY
 from .core import Argument
 from .core import Command
 from .core import Context
@@ -13,7 +14,7 @@ from .core import Group
 from .core import Option
 from .core import Parameter
 from .core import ParameterSource
-from .exceptions import UsageError
+from .exceptions import ClickException
 from .utils import echo
 
 
@@ -274,6 +275,18 @@ class ShellComplete:
         only used for completion; even if it points at a file, that file
         is not opened.
 
+        Contexts created while resolving the args run with
+        :attr:`~click.Context.shell_completion` enabled. A writable
+        :class:`~click.File` value is converted to an in-memory
+        placeholder rather than a real file or stream, so completion can
+        not create, replace, or write to any output target. Read-only
+        files are still opened normally. If a callback raises a
+        :class:`~click.ClickException` such as
+        :class:`~click.FileError`, no completions are returned. A
+        :class:`~click.FileError` raised while contexts are built is held
+        until they all close, so the real handles opened by read-only
+        parameters are still released.
+
         :param args: List of complete args before the incomplete value.
         :param incomplete: Value being completed. May be empty.
         """
@@ -281,7 +294,7 @@ class ShellComplete:
             ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
             obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
             return obj.shell_complete(ctx, incomplete)
-        except UsageError:
+        except ClickException:
             return []
 
     def format_completion(self, item: CompletionItem) -> str:
@@ -554,35 +567,29 @@ def _resolve_context(
 ) -> Context:
     """Produce the context hierarchy starting with the command and
     traversing the complete arguments. This only follows the commands,
-    it doesn't trigger input prompts or callbacks.
+    it doesn't trigger input prompts or the command callback. Parameter
+    callbacks still run to build ``ctx.params``.
+
+    Every context is marked with ``shell_completion=True`` so writable
+    :class:`~click.File` parameters don't open real files or streams.
 
     :param cli: Command being called.
     :param prog_name: Name of the executable in the shell.
     :param args: List of complete args before the incomplete value.
     """
     ctx_args["resilient_parsing"] = True
+    # Mark every context created while resolving the completion. Writable
+    # File parameters must be converted without opening their target.
+    ctx_args["shell_completion"] = True
     with cli.make_context(prog_name, args.copy(), **ctx_args) as ctx:
-        args = ctx._protected_args + ctx.args
+        try:
+            args = ctx._protected_args + ctx.args
 
-        while args:
-            command = ctx.command
+            while args:
+                command = ctx.command
 
-            if isinstance(command, Group):
-                if not command.chain:
-                    name, cmd, args = command.resolve_command(ctx, args)
-
-                    if cmd is None:
-                        return ctx
-
-                    with cmd.make_context(
-                        name, args, parent=ctx, resilient_parsing=True
-                    ) as sub_ctx:
-                        ctx = sub_ctx
-                        args = ctx._protected_args + ctx.args
-                else:
-                    sub_ctx = ctx
-
-                    while args:
+                if isinstance(command, Group):
+                    if not command.chain:
                         name, cmd, args = command.resolve_command(ctx, args)
 
                         if cmd is None:
@@ -592,17 +599,46 @@ def _resolve_context(
                             name,
                             args,
                             parent=ctx,
-                            allow_extra_args=True,
-                            allow_interspersed_args=False,
                             resilient_parsing=True,
-                        ) as sub_sub_ctx:
-                            sub_ctx = sub_sub_ctx
-                            args = sub_ctx.args
+                            shell_completion=True,
+                        ) as sub_ctx:
+                            ctx = sub_ctx
+                            args = ctx._protected_args + ctx.args
+                    else:
+                        sub_ctx = ctx
 
-                    ctx = sub_ctx
-                    args = [*sub_ctx._protected_args, *sub_ctx.args]
-            else:
-                break
+                        while args:
+                            name, cmd, args = command.resolve_command(ctx, args)
+
+                            if cmd is None:
+                                return ctx
+
+                            with cmd.make_context(
+                                name,
+                                args,
+                                parent=ctx,
+                                allow_extra_args=True,
+                                allow_interspersed_args=False,
+                                resilient_parsing=True,
+                                shell_completion=True,
+                            ) as sub_sub_ctx:
+                                sub_ctx = sub_sub_ctx
+                                args = sub_ctx.args
+
+                        ctx = sub_ctx
+                        args = [*sub_ctx._protected_args, *sub_ctx.args]
+                else:
+                    break
+        finally:
+            # A FileError raised by a parameter callback was stashed so
+            # every context could tear down normally (closing real
+            # read-only files). Re-raise it after this context (and all
+            # its parents) close; get_completions turns it into an empty
+            # list. An in-flight exception keeps propagating unchanged.
+            file_error = ctx.meta.get(_COMPLETION_FILE_ERROR_KEY)
+
+            if file_error is not None:
+                raise file_error
 
     return ctx
 

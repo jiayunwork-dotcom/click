@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import collections.abc as cabc
 import enum
+import io
 import os
 import stat
 import sys
+import types as _types
 import typing as t
 from datetime import datetime
 from gettext import gettext as _
@@ -13,6 +15,7 @@ from gettext import ngettext
 from ._compat import _get_argv_encoding
 from ._compat import open_stream
 from .exceptions import BadParameter
+from .exceptions import FileError
 from .utils import format_filename
 from .utils import LazyFile
 from .utils import safecall
@@ -731,10 +734,21 @@ class File(ParamType):
     be moved over to the original location.  This is useful if a file
     regularly read by other users is modified.
 
+    During shell completion, a file opened in a writable mode (any mode
+    containing ``w``, ``a``, ``x``, or ``+``) is not opened for real.
+    The value is converted to an in-memory completion placeholder
+    instead, so completion can never create, replace, or write to the
+    output file or standard stream. Its ``name`` is the path or ``-``
+    that was passed, and its ``mode`` is the configured mode. See
+    :doc:`/shell-completion`.
+
     See :ref:`file-args` for more information.
 
     .. versionchanged:: 2.0
         Added the ``atomic`` parameter.
+
+    .. versionchanged:: 8.3
+        Writable files are not opened during shell completion.
     """
 
     name = "filename"
@@ -778,6 +792,21 @@ class File(ParamType):
             return value
 
         value = t.cast("str | os.PathLike[str]", value)
+
+        # While shell completion is being resolved, never open a writable
+        # file or standard stream. Replacing or creating the target, or
+        # writing bytes to it, must not happen merely because the user
+        # pressed Tab. Use an in-memory placeholder that answers the
+        # attributes and IO callbacks are likely to use.
+        if (
+            ctx is not None
+            and ctx.shell_completion
+            and any(flag in self.mode for flag in ("w", "a", "x", "+"))
+        ):
+            return t.cast(
+                "t.IO[t.Any]",
+                _CompletionFile(value, self.mode, self.encoding, self.errors),
+            )
 
         try:
             lazy = self.resolve_lazy_flag(value)
@@ -826,6 +855,149 @@ class File(ParamType):
         from click.shell_completion import CompletionItem
 
         return [CompletionItem(incomplete, type="file")]
+
+
+class _CompletionFile:
+    """In-memory file object returned by :class:`File` while shell
+    completion is being resolved. It stands in for a file that would be
+    opened in a writable mode so that completion never touches the real
+    target, whether that is a path or the ``-`` standard stream.
+
+    The :attr:`name` is the path string (or ``-``) that would have been
+    opened, and :attr:`mode` is the mode configured on the :class:`File`
+    type. IO is simulated against an in-memory buffer; it never reaches a
+    real file or stream and nothing is written when the context closes.
+    A callback that cannot do its work without a real file may raise
+    :exc:`~click.exceptions.FileError`; completion then produces no
+    suggestions.
+
+    .. versionadded:: 8.3
+    """
+
+    def __init__(
+        self,
+        filename: str | os.PathLike[str],
+        mode: str,
+        encoding: str | None = None,
+        errors: str | None = "strict",
+    ) -> None:
+        # ``os.fspath`` keeps the exact value passed, including bytes
+        # paths, matching LazyFile's behavior. The declared type follows
+        # File's str/PathLike input domain.
+        self.name: str = os.fspath(filename)
+        self.mode = mode
+        self.encoding = encoding
+        self.errors = errors
+        self._binary = "b" in mode
+        self._buffer: io.BytesIO | io.StringIO
+
+        if self._binary:
+            self._buffer = io.BytesIO()
+        else:
+            self._buffer = io.StringIO()
+
+    def _check_writable(self) -> None:
+        if not self.writable():
+            raise FileError(self.name, hint=_("file is not open for writing"))
+
+    def _check_readable(self) -> None:
+        if not self.readable():
+            raise FileError(self.name, hint=_("file is not open for reading"))
+
+    def readable(self) -> bool:
+        return any(flag in self.mode for flag in ("r", "+"))
+
+    def writable(self) -> bool:
+        return any(flag in self.mode for flag in ("w", "a", "x", "+"))
+
+    def seekable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    @property
+    def closed(self) -> bool:
+        return self._buffer.closed
+
+    def write(self, s: str | bytes) -> int:
+        self._check_writable()
+
+        if isinstance(self._buffer, io.BytesIO):
+            if not isinstance(s, bytes):
+                raise TypeError("a bytes-like object is required")
+
+            return self._buffer.write(s)
+
+        if not isinstance(s, str):
+            raise TypeError("write() argument must be str, not bytes")
+
+        return self._buffer.write(s)
+
+    def writelines(self, lines: cabc.Iterable[str | bytes]) -> None:
+        self._check_writable()
+
+        for line in lines:
+            self.write(line)
+
+    def read(self, size: int | None = -1) -> str | bytes:
+        self._check_readable()
+        return self._buffer.read(size)
+
+    def readline(self, size: int = -1) -> str | bytes:
+        self._check_readable()
+        return self._buffer.readline(size)
+
+    def readlines(self, hint: int = -1) -> list[str] | list[bytes]:
+        self._check_readable()
+        return self._buffer.readlines(hint)
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._buffer.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._buffer.tell()
+
+    def truncate(self, size: int | None = None) -> int:
+        self._check_writable()
+        return self._buffer.truncate(size)
+
+    def flush(self) -> None:
+        self._buffer.flush()
+
+    def close(self) -> None:
+        # Only close the in-memory buffer. There is no real resource to
+        # release, and an atomic write must not be "completed" on close.
+        self._buffer.close()
+
+    def fileno(self) -> int:
+        raise OSError(_("No real file is opened while shell completion is running."))
+
+    def __enter__(self) -> _CompletionFile:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        tb: _types.TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __iter__(self) -> cabc.Iterator[str | bytes]:
+        self._check_readable()
+        return iter(self._buffer)
+
+    def __next__(self) -> str | bytes:
+        self._check_readable()
+
+        if isinstance(self._buffer, io.BytesIO):
+            return next(self._buffer)
+
+        return next(self._buffer)
+
+    def __repr__(self) -> str:
+        return f"<completion file '{format_filename(self.name)}' {self.mode}>"
 
 
 def _is_file_like(value: t.Any) -> te.TypeGuard[t.IO[t.Any]]:

@@ -181,6 +181,67 @@ start with the incomplete value.
         click.echo(f"Value: {os.environ[name]}")
 
 
+Writable File Parameters
+------------------------
+
+Pressing Tab must never run the command, so completion must not produce
+the command's side effects. In particular, a :class:`~click.File`
+parameter whose mode contains ``w``, ``a``, ``x``, or ``+`` is never
+opened for real while completion args are resolved. This applies to
+options and arguments, values from the command line, environment
+variables, and defaults, and to both lazy and immediate opening and
+atomic files. Completion does not create a missing file, truncate or
+replace an existing one, or write any bytes. A value of ``-`` does not
+write to the real standard output stream either. Read-only
+:class:`~click.File` parameters are still opened and converted normally.
+
+Instead of a real file, a writable parameter is converted to an
+in-memory placeholder. Parameter callbacks and completion callbacks can
+still inspect and use it:
+
+-   ``value.name`` is the path string that was passed, or ``-``.
+-   ``value.mode`` is the mode configured on the :class:`~click.File`
+    type, not the mode of an open stream.
+-   Read and write calls are simulated against an in-memory buffer, so a
+    callback that needs to touch the file keeps working without reaching
+    a real target. Data written this way is discarded when completion
+    ends.
+-   The placeholder is also available from ``ctx.params`` in the
+    relevant command context. :meth:`~click.Context.get_parameter_source`
+    still reports where the value came from, including in nested groups
+    and chained commands.
+
+If a callback cannot do its work without a real file object, it may
+raise :exc:`~click.FileError`. The error is held until every completion
+context has torn down, so read-only files opened by other parameters
+are still closed; :meth:`~ShellComplete.get_completions` then catches it
+and returns an empty list of suggestions. Do not work around the
+placeholder by reopening the path in the callback, since that would
+perform the write during completion. Files that a callback opens itself
+with Python's built-in :func:`open` are not :class:`~click.File`
+parameters and are not protected.
+
+A real invocation, including a :meth:`~click.Command.main` call started
+on another thread or from inside a completion callback, follows the
+normal rules and opens files for real. The completion placeholder is
+never handed to those calls, and ending completion does not close or
+flush their file handles.
+
+.. code-block:: python
+
+    @click.command()
+    @click.option("--out", type=click.File("w"))
+    @click.argument("name", shell_complete=complete_name)
+    def cli(out, name):
+        out.write("only written by a real invocation, not by Tab\n")
+
+    def complete_name(ctx, param, incomplete):
+        out = ctx.params["out"]
+        # out.name is the passed path (or "-"), out.mode is "w".
+        click.echo(f"completing for {out.name} ({out.mode})", err=True)
+        return ["a", "b"] if incomplete == "" else []
+
+
 Adding Support for a Shell
 --------------------------
 

@@ -41,6 +41,12 @@ And from the command line:
                terminate_input=True)
         invoke(inout, args=['hello.txt', '-'])
 
+A file opened in a writable mode (``w``, ``a``, ``x``, or ``+``) is not
+opened while shell completion is being resolved, so pressing Tab can't
+create, replace, or write to the target. See
+:doc:`shell-completion` for how callbacks access the in-memory
+placeholder.
+
 File Path Arguments
 ----------------------
 

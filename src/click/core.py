@@ -25,6 +25,7 @@ from .exceptions import Abort
 from .exceptions import BadParameter
 from .exceptions import ClickException
 from .exceptions import Exit
+from .exceptions import FileError
 from .exceptions import MissingParameter
 from .exceptions import NoArgsIsHelpError
 from .exceptions import UsageError
@@ -50,6 +51,12 @@ if t.TYPE_CHECKING:
 
 F = t.TypeVar("F", bound="t.Callable[..., t.Any]")
 V = t.TypeVar("V")
+
+#: ``Context.meta`` key holding a :class:`~click.FileError` that a
+#: parameter callback raised while shell completion was being resolved.
+#: It is re-raised after every context has torn down so the completion
+#: entry point can return no suggestions without leaking real handles.
+_COMPLETION_FILE_ERROR_KEY = "click.shell_completion.file_error"
 
 
 def _complete_visible_commands(
@@ -211,6 +218,15 @@ class Context:
                               invocation.  Default values will also be
                               ignored.  This is useful for implementing
                               things such as completion support.
+    :param shell_completion: if this flag is enabled then the context was
+                             created while resolving shell completion
+                             args. A writable :class:`~click.File`
+                             parameter is converted to an in-memory
+                             placeholder instead of opening a real file
+                             or stream, so completion can never create,
+                             replace, or write to an output target.
+                             Inherited from the parent context so nested
+                             groups and chained commands stay protected.
     :param allow_extra_args: if this is set to `True` then extra arguments
                              at the end will not raise an error and will be
                              kept on the context.  The default is to inherit
@@ -241,6 +257,9 @@ class Context:
         with an ``@path`` argument are read from. References must stay
         within it. Defaults to the value from the parent context, or
         ``None`` to disable argument file expansion.
+
+    .. versionchanged:: 8.3
+        Added the ``shell_completion`` parameter and attribute.
 
     .. versionchanged:: 8.2
         The ``protected_args`` attribute is deprecated and will be removed in
@@ -294,6 +313,7 @@ class Context:
         color: bool | None = None,
         show_default: bool | None = None,
         argfile_root: str | os.PathLike[str] | None = None,
+        shell_completion: bool | None = None,
     ) -> None:
         #: the parent context or `None` if none exists.
         self.parent = parent
@@ -447,6 +467,14 @@ class Context:
         #: Root directory for expanding ``@path`` argument files, or
         #: ``None`` if argument file expansion is disabled.
         self.argfile_root: str | os.PathLike[str] | None = argfile_root
+
+        if shell_completion is None:
+            shell_completion = parent.shell_completion if parent is not None else False
+
+        #: Whether this context was created while resolving shell
+        #: completion args. When true, writable :class:`~click.File`
+        #: parameters don't open real files or standard streams.
+        self.shell_completion: bool = shell_completion
 
         #: Shared argument file expander, created lazily on the root
         #: context so limits and caches apply to the whole invocation.
@@ -2439,6 +2467,19 @@ class Parameter:
 
             try:
                 value = self.process_value(ctx, value)
+            except FileError as e:
+                # While resolving shell completion, stash a FileError
+                # instead of raising immediately. Letting it propagate at
+                # once would skip the normal teardown of nested contexts,
+                # leaking real handles (such as read-only files). The
+                # completion entry point re-raises it after every context
+                # closes and returns no suggestions. Other resilient
+                # parsing still swallows exceptions so a partial command
+                # line doesn't fail.
+                if ctx.shell_completion:
+                    ctx.meta.setdefault(_COMPLETION_FILE_ERROR_KEY, e)
+
+                value = None
             except Exception:
                 if not ctx.resilient_parsing:
                     raise

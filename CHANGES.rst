@@ -13,6 +13,15 @@ Unreleased
 -   Add the ``direct_only`` parameter to :class:`Option`. The option and
     every value it consumes must be passed directly instead of through an
     argument file. The same checks apply during shell completion.
+-   A writable :class:`File` parameter (mode containing ``w``, ``a``,
+    ``x``, or ``+``) is no longer opened while shell completion is being
+    resolved. It is converted to an in-memory placeholder whose ``name``
+    and ``mode`` match the passed value and configured type, so
+    completion can't create, replace, or write to the target file or the
+    ``-`` standard stream. Read-only files are still opened. A
+    :class:`FileError` raised by a callback is held until the completion
+    contexts close, so real handles are still released, and then
+    completion returns no suggestions. :issue:`139`
 
 Version 8.2.1
 -------------
