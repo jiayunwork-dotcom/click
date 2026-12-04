@@ -13,6 +13,7 @@ from .core import Group
 from .core import Option
 from .core import Parameter
 from .core import ParameterSource
+from .exceptions import UsageError
 from .utils import echo
 
 
@@ -267,12 +268,21 @@ class ShellComplete:
         from the complete args. Call that object's ``shell_complete``
         method to get the completions for the incomplete value.
 
+        Argument files and ``direct_only`` options are checked the same
+        way as during a normal invocation. If the complete args violate
+        those rules, no completions are returned. The incomplete value is
+        only used for completion; even if it points at a file, that file
+        is not opened.
+
         :param args: List of complete args before the incomplete value.
         :param incomplete: Value being completed. May be empty.
         """
-        ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
-        obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
-        return obj.shell_complete(ctx, incomplete)
+        try:
+            ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
+            obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
+            return obj.shell_complete(ctx, incomplete)
+        except UsageError:
+            return []
 
     def format_completion(self, item: CompletionItem) -> str:
         """Format a completion item into the form recognized by the

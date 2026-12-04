@@ -449,3 +449,19 @@ can still be passed a value, but only if the flag is given the
     invoke(hello, args=["--name", "Value"])
     invoke(hello, args=["--name"])
 ```
+
+## Direct Only Options
+
+An option with `direct_only=True` must be provided directly on the
+command line. When {ref}`argument files <argument-files>` are enabled,
+the option and every value it consumes are rejected if they come from a
+file instead. This keeps options that decide an operation's scope under
+the operator's control. Options that are not explicitly provided still
+use their environment variable, default, or prompt.
+
+```python
+@click.command(context_settings={"argfile_root": "config"})
+@click.option("--scope", direct_only=True)
+def cli(scope):
+    click.echo(scope)
+```

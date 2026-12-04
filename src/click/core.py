@@ -19,6 +19,8 @@ from itertools import repeat
 from types import TracebackType
 
 from . import types
+from ._argfile import ArgfileExpander
+from ._argfile import get_expander
 from .exceptions import Abort
 from .exceptions import BadParameter
 from .exceptions import ClickException
@@ -235,6 +237,10 @@ class Context:
         value is not set, it defaults to the value from the parent
         context. ``Command.show_default`` overrides this default for the
         specific command.
+    :param argfile_root: Local directory that argument files referenced
+        with an ``@path`` argument are read from. References must stay
+        within it. Defaults to the value from the parent context, or
+        ``None`` to disable argument file expansion.
 
     .. versionchanged:: 8.2
         The ``protected_args`` attribute is deprecated and will be removed in
@@ -287,6 +293,7 @@ class Context:
         token_normalize_func: t.Callable[[str], str] | None = None,
         color: bool | None = None,
         show_default: bool | None = None,
+        argfile_root: str | os.PathLike[str] | None = None,
     ) -> None:
         #: the parent context or `None` if none exists.
         self.parent = parent
@@ -433,6 +440,17 @@ class Context:
 
         #: Show option default values when formatting help text.
         self.show_default: bool | None = show_default
+
+        if argfile_root is None and parent is not None:
+            argfile_root = parent.argfile_root
+
+        #: Root directory for expanding ``@path`` argument files, or
+        #: ``None`` if argument file expansion is disabled.
+        self.argfile_root: str | os.PathLike[str] | None = argfile_root
+
+        #: Shared argument file expander, created lazily on the root
+        #: context so limits and caches apply to the whole invocation.
+        self._argfile_expander: ArgfileExpander | None = None
 
         self._close_callbacks: list[t.Callable[[], t.Any]] = []
         self._depth = 0
@@ -1189,6 +1207,13 @@ class Command:
     def parse_args(self, ctx: Context, args: list[str]) -> list[str]:
         if not args and self.no_args_is_help and not ctx.resilient_parsing:
             raise NoArgsIsHelpError(ctx)
+
+        expander = get_expander(ctx)
+
+        if expander is not None:
+            # File violations propagate even in resilient parsing; the
+            # shell completion entry point turns them into no suggestions.
+            args = expander.expand(args)
 
         parser = self.make_parser(ctx)
         opts, args, param_order = parser.parse_args(args=args)
@@ -2506,7 +2531,14 @@ class Option(Parameter):
                                context.
     :param help: the help string.
     :param hidden: hide this option from help outputs.
+    :param direct_only: only allow this option and every value it consumes
+        to be given directly on the command line. Reject them if they come
+        from an argument file (``@path``). Has no effect unless the
+        ``argfile_root`` context setting is enabled.
     :param attrs: Other command arguments described in :class:`Parameter`.
+
+    .. versionadded:: 8.3
+        Added the ``direct_only`` parameter.
 
     .. versionchanged:: 8.2
         ``envvar`` used with ``flag_value`` will always use the ``flag_value``,
@@ -2546,6 +2578,7 @@ class Option(Parameter):
         type: types.ParamType | t.Any | None = None,
         help: str | None = None,
         hidden: bool = False,
+        direct_only: bool = False,
         show_choices: bool = True,
         show_envvar: bool = False,
         deprecated: bool | str = False,
@@ -2636,6 +2669,10 @@ class Option(Parameter):
         self.show_default = show_default
         self.show_choices = show_choices
         self.show_envvar = show_envvar
+
+        #: Whether the option and its values must be provided directly
+        #: instead of through an argument file.
+        self.direct_only = direct_only
 
         if __debug__:
             if deprecated and prompt:

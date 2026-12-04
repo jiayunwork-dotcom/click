@@ -30,6 +30,8 @@ from collections import deque
 from gettext import gettext as _
 from gettext import ngettext
 
+from ._argfile import DirectOnlyError
+from ._argfile import Token
 from .exceptions import BadArgumentUsage
 from .exceptions import BadOptionUsage
 from .exceptions import NoSuchOption
@@ -293,6 +295,32 @@ class _OptionParser:
         """
         self._args.append(_Argument(obj, dest=dest, nargs=nargs))
 
+    def _check_direct_only(
+        self, option: _Option, token: str, value: t.Any = None
+    ) -> None:
+        """Raise if a ``direct_only`` option or one of its values came
+        from an argument file instead of directly from the command line.
+        """
+        if not getattr(option.obj, "direct_only", False):
+            return
+
+        tokens = [token]
+
+        if isinstance(value, tuple):
+            tokens.extend(value)
+        elif value is not None:
+            tokens.append(value)
+
+        for item in tokens:
+            if isinstance(item, Token) and not item.direct:
+                raise DirectOnlyError(
+                    _(
+                        "Option {name!r} must be provided directly on the"
+                        " command line, not through an argument file."
+                    ).format(name=option.obj.opts[0]),
+                    ctx=self.ctx,
+                )
+
     def parse_args(
         self, args: list[str]
     ) -> tuple[dict[str, t.Any], list[str], list[CoreParameter]]:
@@ -306,6 +334,11 @@ class _OptionParser:
         try:
             self._process_args_for_options(state)
             self._process_args_for_args(state)
+        except DirectOnlyError:
+            # Source violations must surface even during resilient
+            # parsing (shell completion), so don't swallow them with the
+            # other usage errors.
+            raise
         except UsageError:
             if self.ctx is None or not self.ctx.resilient_parsing:
                 raise
@@ -359,7 +392,11 @@ class _OptionParser:
         # not a very interesting subset!
 
     def _match_long_opt(
-        self, opt: str, explicit_value: str | None, state: _ParsingState
+        self,
+        arg: str,
+        opt: str,
+        explicit_value: str | None,
+        state: _ParsingState,
     ) -> None:
         if opt not in self._long_opt:
             from difflib import get_close_matches
@@ -368,6 +405,8 @@ class _OptionParser:
             raise NoSuchOption(opt, possibilities=possibilities, ctx=self.ctx)
 
         option = self._long_opt[opt]
+        self._check_direct_only(option, arg)
+
         if option.takes_value:
             # At this point it's safe to modify rargs by injecting the
             # explicit value, because no exception is raised in this
@@ -377,6 +416,7 @@ class _OptionParser:
                 state.rargs.insert(0, explicit_value)
 
             value = self._get_value_from_state(opt, option, state)
+            self._check_direct_only(option, arg, value)
 
         elif explicit_value is not None:
             raise BadOptionUsage(
@@ -404,14 +444,23 @@ class _OptionParser:
                     unknown_options.append(ch)
                     continue
                 raise NoSuchOption(opt, ctx=self.ctx)
+
+            self._check_direct_only(option, arg)
+
             if option.takes_value:
                 # Any characters left in arg?  Pretend they're the
                 # next arg, and stop consuming characters of arg.
                 if i < len(arg):
-                    state.rargs.insert(0, arg[i:])
+                    # Preserve the argument's origin so a value taken from
+                    # an argument file stays marked as indirect.
+                    if isinstance(arg, Token):
+                        state.rargs.insert(0, Token(arg[i:], direct=arg.direct))
+                    else:
+                        state.rargs.insert(0, arg[i:])
                     stop = True
 
                 value = self._get_value_from_state(opt, option, state)
+                self._check_direct_only(option, arg, value)
 
             else:
                 value = None
@@ -473,6 +522,9 @@ class _OptionParser:
         # to long match the option first.
         if "=" in arg:
             long_opt, explicit_value = arg.split("=", 1)
+
+            if isinstance(arg, Token):
+                explicit_value = Token(explicit_value, direct=arg.direct)
         else:
             long_opt = arg
         norm_long_opt = _normalize_opt(long_opt, self.ctx)
@@ -481,7 +533,7 @@ class _OptionParser:
         # the long option matching code.  Note that this allows options
         # like "-foo" to be matched as long options.
         try:
-            self._match_long_opt(norm_long_opt, explicit_value, state)
+            self._match_long_opt(arg, norm_long_opt, explicit_value, state)
         except NoSuchOption:
             # At this point the long option matching failed, and we need
             # to try with short options.  However there is a special rule

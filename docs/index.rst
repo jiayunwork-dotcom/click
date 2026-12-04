@@ -100,6 +100,7 @@ General Reference
    options
    option-decorators
    arguments
+   argument-files
    commands-and-groups
    commands
    documentation

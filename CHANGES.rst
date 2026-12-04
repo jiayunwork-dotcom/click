@@ -1,5 +1,19 @@
 .. currentmodule:: click
 
+Version 8.3.0
+-------------
+
+Unreleased
+
+-   Add support for expanding ``@path`` arguments from UTF-8 JSON files
+    containing an array of strings, enabled with the ``argfile_root``
+    context setting. References are confined to the root directory, may
+    be nested, and are limited to 32 distinct files and 4096 strings per
+    invocation.
+-   Add the ``direct_only`` parameter to :class:`Option`. The option and
+    every value it consumes must be passed directly instead of through an
+    argument file. The same checks apply during shell completion.
+
 Version 8.2.1
 -------------
 
