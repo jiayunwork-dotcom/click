@@ -88,3 +88,61 @@ File open behavior can be controlled by the boolean kwarg ``lazy``. If a file is
 Since files opened for writing will typically empty the file, the lazy mode should only be disabled if the developer is absolutely sure that this is intended behavior.
 
 It is also possible to open files in atomic mode by passing ``atomic=True``.  In atomic mode, all writes go into a separate file in the same folder, and upon completion, the file will be moved over to the original location.  This is useful if a file regularly read by other users is modified.
+
+Publishing Output Only on Success
+----------------------------------
+
+Audit and report jobs often share a single destination: two jobs may write
+the same report, and a failed run must not replace the last known good
+report. Pass ``publish_on_success=True`` together with ``atomic=True`` to
+:class:`File` to publish the output only after the whole command invocation
+succeeds:
+
+.. code-block:: python
+
+    @click.command()
+    @click.option(
+        "--report",
+        type=click.File("wb", atomic=True, publish_on_success=True),
+        required=True,
+    )
+    def audit(report):
+        """Write the audit report to REPORT."""
+        report.write(b"audit data\n")
+
+When ``publish_on_success`` is enabled:
+
+*   Only the ``w`` and ``wb`` modes are accepted and ``atomic=True`` is
+    required. Any other combination raises ``ValueError`` while the
+    :class:`File` type is constructed.
+*   All writes go to a temporary file in the destination directory.
+    Calling ``flush()`` or closing the file manually does not deliver it,
+    and neither does a subcommand finishing.
+*   The destination is replaced once with the complete temporary file only
+    after the command callback, the result callbacks that should run, and
+    all resource cleanup have ended normally.
+*   If an exception propagates out of the call, or a callback exits early
+    with ``ctx.exit(0)`` or ``ctx.exit(1)``, the output is void: the
+    target is left unchanged and the temporary file is removed. A lazy
+    file that is never opened produces no replacement.
+*   At most one option or argument with this option enabled may bind an
+    output path in a single :meth:`Command.main` call, counting parameters
+    on the command, its groups, nested groups and chained subcommands
+    together. Passing ``-`` or an open file stream, converting this type
+    outside a :meth:`Command.main` call, or binding a second such parameter
+    raises :exc:`~click.BadParameter`.
+*   A second :meth:`Command.main` call started from a callback with a
+    different target is settled as its own invocation.
+*   Within one process, two calls binding the same absolute path while the
+    first is still active cannot both publish. The second call fails with
+    :exc:`~click.FileError` (it may be rejected while binding, before its
+    callback runs), and the losing call never overwrites the winning
+    file. The check is non-blocking, so a call whose writer callback is
+    blocked does not prevent the other call from finishing or failing.
+*   If the destination is a directory and cannot be replaced, delivery
+    raises :exc:`~click.FileError`; the directory is untouched and the
+    temporary file is cleaned up.
+
+The option defaults to ``False``. Existing ``click.File`` usage, including
+``atomic=True`` files that are moved into place when closed, is unchanged.
+

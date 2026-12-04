@@ -410,6 +410,21 @@ def open_stream(
     # as a proxy in the same folder and then using the fdopen
     # functionality to wrap it in a Python file.  Then we wrap it in an
     # atomic file that moves the file over on close.
+    tmp_filename, fd = _create_atomic_temp(filename, binary=binary)
+
+    f = _wrap_io_open(fd, mode, encoding, errors)
+    af = _AtomicFile(f, tmp_filename, os.path.realpath(filename))
+    return t.cast(t.IO[t.Any], af), True
+
+
+def _create_atomic_temp(filename: str, *, binary: bool) -> tuple[str, int]:
+    """Create a uniquely named temporary file next to ``filename``.
+
+    The temporary file is created with ``O_EXCL`` so concurrent writers
+    never share one.  If ``filename`` already exists, its permissions are
+    copied onto the temporary file.  Returns the temporary path and the
+    open file descriptor.
+    """
     import errno
     import random
 
@@ -442,11 +457,10 @@ def open_stream(
             raise
 
     if perm is not None:
-        os.chmod(tmp_filename, perm)  # in case perm includes bits in umask
+        # in case perm includes bits in umask
+        os.chmod(tmp_filename, perm)
 
-    f = _wrap_io_open(fd, mode, encoding, errors)
-    af = _AtomicFile(f, tmp_filename, os.path.realpath(filename))
-    return t.cast(t.IO[t.Any], af), True
+    return tmp_filename, fd
 
 
 class _AtomicFile:
@@ -480,6 +494,58 @@ class _AtomicFile:
         tb: TracebackType | None,
     ) -> None:
         self.close(delete=exc_type is not None)
+
+    def __repr__(self) -> str:
+        return repr(self._f)
+
+
+class _DeferredPublishFile:
+    """A write file for :class:`~click.File` with ``publish_on_success``.
+
+    All writes go to a temporary file in the same directory, just like
+    :class:`_AtomicFile`.  Unlike ``_AtomicFile``, closing or flushing the
+    file never replaces the destination.  The owning publication performs
+    the single ``os.replace`` after the whole ``Command.main`` invocation,
+    its result callbacks and all resource cleanup have finished
+    successfully.
+    """
+
+    def __init__(self, f: t.IO[t.Any], tmp_filename: str, target_filename: str) -> None:
+        self._f = f
+        self._tmp_filename = tmp_filename
+        self._target_filename = target_filename
+        self.closed = False
+
+    @property
+    def name(self) -> str:
+        return self._target_filename
+
+    @property
+    def tmp_filename(self) -> str:
+        return self._tmp_filename
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self._f.close()
+
+    def flush(self) -> None:
+        self._f.flush()
+
+    def __getattr__(self, name: str) -> t.Any:
+        return getattr(self._f, name)
+
+    def __enter__(self) -> _DeferredPublishFile:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def __repr__(self) -> str:
         return repr(self._f)

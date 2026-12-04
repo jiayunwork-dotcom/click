@@ -21,6 +21,9 @@ from types import TracebackType
 from . import types
 from ._argfile import ArgfileExpander
 from ._argfile import get_expander
+from ._publish import pop_session
+from ._publish import PublicationSession
+from ._publish import push_session
 from .exceptions import Abort
 from .exceptions import BadParameter
 from .exceptions import ClickException
@@ -453,6 +456,9 @@ class Context:
         self._argfile_expander: ArgfileExpander | None = None
 
         self._close_callbacks: list[t.Callable[[], t.Any]] = []
+        self._after_close_callbacks: list[
+            t.Callable[[type[BaseException] | None], None]
+        ] = []
         self._depth = 0
         self._parameter_source: dict[str, ParameterSource] = {}
         self._exit_stack = ExitStack()
@@ -503,7 +509,7 @@ class Context:
     ) -> None:
         self._depth -= 1
         if self._depth == 0:
-            self.close()
+            self.close(exc_type)
         pop_context()
 
     @contextmanager
@@ -627,14 +633,45 @@ class Context:
         """
         return self._exit_stack.callback(f)
 
-    def close(self) -> None:
+    def call_after_close(
+        self, f: t.Callable[[type[BaseException] | None], None]
+    ) -> None:
+        """Register a function to run after all callbacks registered with
+        :meth:`call_on_close` and context managers entered with
+        :meth:`with_resource` have been torn down by :meth:`close`.
+
+        The function receives the exception type that caused the context
+        manager to exit, or ``None`` for a normal close or a direct call to
+        :meth:`close` (for example from :meth:`exit`).
+
+        This is used by the deferred publication machinery to replace the
+        output file only after every resource has been cleaned up.
+
+        :param f: The function to execute after teardown.
+        .. versionadded:: 8.3
+        """
+        self._after_close_callbacks.append(f)
+
+    def close(self, exc_type: type[BaseException] | None = None) -> None:
         """Invoke all close callbacks registered with
         :meth:`call_on_close`, and exit all context managers entered
         with :meth:`with_resource`.
+
+        Afterwards, run the callbacks registered with
+        :meth:`call_after_close`.
+
+        :param exc_type: The exception type propagating through the
+            context manager exit, if any.
         """
         self._exit_stack.close()
         # In case the context is reused, create a new exit stack.
         self._exit_stack = ExitStack()
+
+        after_close_callbacks = self._after_close_callbacks
+        self._after_close_callbacks = []
+
+        for callback in after_close_callbacks:
+            callback(exc_type)
 
     @property
     def command_path(self) -> str:
@@ -1382,10 +1419,21 @@ class Command:
         # Process shell completion requests and exit early.
         self._main_shell_completion(extra, prog_name, complete_var)
 
+        # One publication session per Command.main call. It enforces the
+        # single publish_on_success binding across all command/group/chain
+        # levels and settles the deferred delivery after context cleanup.
+        session = PublicationSession()
+        push_session(session)
+
         try:
             try:
                 with self.make_context(prog_name, args, **extra) as ctx:
-                    rv = self.invoke(ctx)
+                    ctx.call_after_close(session.finalize_after_close)
+                    session.begin_invoke()
+                    try:
+                        rv = self.invoke(ctx)
+                    finally:
+                        session.end_invoke()
                     if not standalone_mode:
                         return rv
                     # it's not safe to `ctx.exit(rv)` here!
@@ -1429,6 +1477,15 @@ class Command:
                 raise
             echo(_("Aborted!"), file=sys.stderr)
             sys.exit(1)
+        finally:
+            # If the after-close hook never ran (for example because
+            # parsing failed), make sure the binding claim and any temp
+            # files are released. Then detach the thread-local session so
+            # nested or subsequent main calls get a fresh one.
+            try:
+                session.dispose()
+            finally:
+                pop_session(session)
 
     def _main_shell_completion(
         self,

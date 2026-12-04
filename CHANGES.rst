@@ -13,6 +13,21 @@ Unreleased
 -   Add the ``direct_only`` parameter to :class:`Option`. The option and
     every value it consumes must be passed directly instead of through an
     argument file. The same checks apply during shell completion.
+-   Add the ``publish_on_success`` parameter to :class:`File`. It requires
+    ``mode`` to be ``w`` or ``wb`` and ``atomic=True``, otherwise
+    ``ValueError`` is raised at construction. When enabled, writes go to a
+    temporary file and the destination is replaced only after the entire
+    ``Command.main`` invocation -- command callbacks, the result callbacks
+    that run and resource cleanup -- completes normally. Exceptions and
+    early ``ctx.exit()`` calls discard the temporary file without touching
+    the target, and a lazy file that is never opened is not delivered. A
+    single invocation allows at most one such binding across group and
+    chained-command levels; ``-``, file streams, conversion outside
+    ``Command.main`` and a second binding raise ``BadParameter``.
+    Concurrent invocations in one process cannot publish the same absolute
+    path twice; the loser raises :exc:`FileError` and never overwrites the
+    winner's file. A directory target that cannot be replaced raises
+    :exc:`FileError`.
 
 Version 8.2.1
 -------------

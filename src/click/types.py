@@ -731,7 +731,19 @@ class File(ParamType):
     be moved over to the original location.  This is useful if a file
     regularly read by other users is modified.
 
+    If ``publish_on_success`` is enabled together with ``atomic=True``, the
+    file is only moved into place after the entire :meth:`Command.main`
+    invocation has succeeded -- the command callback, the result callbacks
+    that run, and all resource cleanup included. A failed or cancelled
+    invocation leaves the target untouched and removes the temporary file.
+    At most one parameter with this option enabled may bind a path per
+    ``Command.main`` call, and the same absolute path cannot be bound by
+    two concurrent invocations in the same process.
+
     See :ref:`file-args` for more information.
+
+    .. versionchanged:: 8.3
+        Added the ``publish_on_success`` parameter.
 
     .. versionchanged:: 2.0
         Added the ``atomic`` parameter.
@@ -747,12 +759,28 @@ class File(ParamType):
         errors: str | None = "strict",
         lazy: bool | None = None,
         atomic: bool = False,
+        publish_on_success: bool = False,
     ) -> None:
+        if publish_on_success:
+            if mode not in ("w", "wb"):
+                raise ValueError(
+                    "publish_on_success=True only supports the 'w' or 'wb'"
+                    f" file modes, got {mode!r}."
+                )
+
+            if not atomic:
+                raise ValueError(
+                    "publish_on_success=True requires atomic=True so that"
+                    " writes go to a temporary file and are published with"
+                    " a single atomic replace."
+                )
+
         self.mode = mode
         self.encoding = encoding
         self.errors = errors
         self.lazy = lazy
         self.atomic = atomic
+        self.publish_on_success = publish_on_success
 
     def to_info_dict(self) -> dict[str, t.Any]:
         info_dict = super().to_info_dict()
@@ -774,6 +802,9 @@ class File(ParamType):
         param: Parameter | None,
         ctx: Context | None,
     ) -> t.IO[t.Any]:
+        if self.publish_on_success:
+            return self._convert_publish_on_success(value, param, ctx)
+
         if _is_file_like(value):
             return value
 
@@ -810,6 +841,71 @@ class File(ParamType):
             return f
         except OSError as e:
             self.fail(f"'{format_filename(value)}': {e.strerror}", param, ctx)
+
+    def _convert_publish_on_success(
+        self,
+        value: str | os.PathLike[str] | t.IO[t.Any],
+        param: Parameter | None,
+        ctx: Context | None,
+    ) -> t.IO[t.Any]:
+        from ._publish import current_session
+
+        if _is_file_like(value):
+            raise BadParameter(
+                "A file stream cannot be used with publish_on_success; pass"
+                " the output path as a string instead.",
+                ctx=ctx,
+                param=param,
+            )
+
+        value = t.cast("str | os.PathLike[str]", value)
+
+        if os.fspath(value) == "-":
+            raise BadParameter(
+                "The '-' standard stream cannot be used with"
+                " publish_on_success; pass an output file path instead.",
+                ctx=ctx,
+                param=param,
+            )
+
+        session = current_session()
+
+        if session is None:
+            raise BadParameter(
+                "A File with publish_on_success=True can only bind its"
+                " output path while a Command.main invocation is running.",
+                ctx=ctx,
+                param=param,
+            )
+
+        publication = session.bind(value, param=param, ctx=ctx, file_type=self)
+
+        try:
+            lazy = self.resolve_lazy_flag(value)
+
+            if lazy:
+                lf = LazyFile(
+                    value,
+                    self.mode,
+                    self.encoding,
+                    self.errors,
+                    atomic=True,
+                    publish=publication,
+                )
+
+                if ctx is not None:
+                    ctx.call_on_close(lf.close_intelligently)
+
+                return t.cast("t.IO[t.Any]", lf)
+
+            f = publication.open_file()
+        except OSError as e:
+            self.fail(f"'{format_filename(value)}': {e.strerror}", param, ctx)
+
+        if ctx is not None:
+            ctx.call_on_close(safecall(f.close))
+
+        return t.cast("t.IO[t.Any]", f)
 
     def shell_complete(
         self, ctx: Context, param: Parameter, incomplete: str

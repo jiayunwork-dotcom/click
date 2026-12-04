@@ -120,16 +120,20 @@ class LazyFile:
         encoding: str | None = None,
         errors: str | None = "strict",
         atomic: bool = False,
+        publish: t.Any | None = None,
     ):
         self.name: str = os.fspath(filename)
         self.mode = mode
         self.encoding = encoding
         self.errors = errors
         self.atomic = atomic
+        #: Optional :class:`~click._publish.Publication` used to open a
+        #: deferred, success-only publish file.
+        self.publish = publish
         self._f: t.IO[t.Any] | None
         self.should_close: bool
 
-        if self.name == "-":
+        if self.name == "-" and self.publish is None:
             self._f, self.should_close = open_stream(filename, mode, encoding, errors)
         else:
             if "r" in mode:
@@ -156,9 +160,13 @@ class LazyFile:
         if self._f is not None:
             return self._f
         try:
-            rv, self.should_close = open_stream(
-                self.name, self.mode, self.encoding, self.errors, atomic=self.atomic
-            )
+            if self.publish is not None:
+                rv = self.publish.open_file()
+                self.should_close = True
+            else:
+                rv, self.should_close = open_stream(
+                    self.name, self.mode, self.encoding, self.errors, atomic=self.atomic
+                )
         except OSError as e:
             from .exceptions import FileError
 
